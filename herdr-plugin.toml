@@ -9,53 +9,53 @@ platforms = ["macos", "linux"]
 id = "home"
 title = "Home"
 contexts = ["global"]
-command = ["herdr-plugin", "home"]
+command = ["perl", "herdr-plugin", "home"]
 
 [[actions]]
 id = "dotfiles"
 title = "Dotfiles"
 contexts = ["global"]
-command = ["herdr-plugin", "dotfiles"]
+command = ["perl", "herdr-plugin", "dotfiles"]
 
 [[actions]]
 id = "terminal"
 title = "Terminal"
-command = ["herdr-plugin", "terminal"]
+command = ["perl", "herdr-plugin", "terminal"]
 
 [[actions]]
 id = "last-workspace"
 title = "Last workspace"
 contexts = ["global", "workspace"]
-command = ["herdr-plugin", "last-workspace", "toggle"]
+command = ["perl", "herdr-plugin", "last-workspace", "toggle"]
 
 [[events]]
 on = "workspace.focused"
-command = ["herdr-plugin", "last-workspace", "focused"]
+command = ["perl", "herdr-plugin", "last-workspace", "focused"]
 
 [[events]]
 on = "workspace.closed"
-command = ["herdr-plugin", "last-workspace", "closed"]
+command = ["perl", "herdr-plugin", "last-workspace", "closed"]
 
 [[actions]]
 id = "nav-left"
 title = "Navigate left"
 contexts = ["workspace"]
-command = ["herdr-plugin", "nav", "left"]
+command = ["perl", "herdr-plugin", "nav", "left"]
 
 [[actions]]
 id = "nav-right"
 title = "Navigate right"
 contexts = ["workspace"]
-command = ["herdr-plugin", "nav", "right"]
+command = ["perl", "herdr-plugin", "nav", "right"]
 
 [[actions]]
 id = "nav-up"
 title = "Navigate up"
 contexts = ["workspace"]
-command = ["herdr-plugin", "nav", "up"]
+command = ["perl", "herdr-plugin", "nav", "up"]
 
 [[actions]]
 id = "nav-down"
 title = "Navigate down"
 contexts = ["workspace"]
-command = ["herdr-plugin", "nav", "down"]
+command = ["perl", "herdr-plugin", "nav", "down"]

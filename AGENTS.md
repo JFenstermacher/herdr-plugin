@@ -7,17 +7,12 @@ only — runs on the stock macOS `/usr/bin/perl`.
 ## Manifest and installation
 
 - `herdr-plugin.toml` is the plugin manifest (actions, events, metadata).
-  It is linked into herdr via `herdr plugin link <this directory>`; the
-  linked plugin directory only holds the manifest.
-- The executable `herdr-plugin` is resolved from `PATH`. To deploy, put the
-  script on `PATH` and make it executable.
-- Manifest changes require relinking — herdr does not pick them up
-  automatically:
-
-  ```bash
-  herdr plugin link /path/to/this/plugin
-  herdr plugin action list --plugin yggdrasil.herdr
-  ```
+  Install from GitHub with `herdr plugin install JFenstermacher/herdr-plugin`,
+  or link a local checkout for development with
+  `herdr plugin link /path/to/this/plugin`.
+- Manifest changes on a linked plugin require relinking — herdr does not
+  pick them up automatically; re-run `herdr plugin link` and verify with
+  `herdr plugin action list --plugin yggdrasil.herdr`.
 
 ## Project structure
 
