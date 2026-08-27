@@ -1,0 +1,709 @@
+#!/usr/bin/perl
+# herdr-plugin — workspace terminal and tooling actions for the herdr
+# terminal workspace manager.
+#
+# Single self-contained executable, standard library only (no build step).
+#
+# Subcommand dispatch:
+#   herdr-plugin nav <left|right|up|down>   smart pane navigation (vim-aware)
+#   herdr-plugin home                       create/focus the home workspace
+#   herdr-plugin dotfiles                   create/focus the dotfiles workspace
+#   herdr-plugin last-workspace <toggle|focused|closed>
+#   herdr-plugin terminal                   manage the terminal pane
+#
+# The herdr library functions are reimplemented by shelling out to the herdr
+# CLI (HERDR_BIN_PATH when set, otherwise "herdr" on PATH) and parsing the
+# JSON-RPC style envelope it prints on stdout.
+
+use strict;
+use warnings;
+
+use JSON::PP ();
+use File::Path qw(make_path);
+use Fcntl qw(:flock);
+use Errno qw(ENOENT);
+use Time::HiRes qw(time);
+
+my $JSON = JSON::PP->new->canonical;
+
+# ---------------------------------------------------------------------------
+# herdr CLI helpers
+# ---------------------------------------------------------------------------
+
+sub herdr_bin {
+    return $ENV{HERDR_BIN_PATH} if defined $ENV{HERDR_BIN_PATH} && length $ENV{HERDR_BIN_PATH};
+    return 'herdr';
+}
+
+# exec_output runs herdr with the given arguments and returns the trimmed
+# standard output. Dies with a herdr-prefixed error on failure.
+sub exec_output {
+    my @args = @_;
+    my $bin  = herdr_bin();
+
+    # Herdr's stderr is captured and discarded (matching the Go
+    # implementation's Output(), which swallows it into the exit error).
+    open(my $saved_stderr, '>&', \*STDERR)
+        or die "herdr: cannot save stderr: $!\n";
+    open(STDERR, '>', File::Spec->devnull())
+        or die "herdr: cannot redirect stderr: $!\n";
+    my $opened = open(my $fh, '-|', $bin, @args);
+    my $open_err = $!;
+    open(STDERR, '>&', $saved_stderr)
+        or die "herdr: cannot restore stderr: $!\n";
+    close($saved_stderr);
+
+    die "herdr: cannot run $bin: $open_err\n" unless $opened;
+    local $/;
+    my $out = <$fh>;
+    close($fh);
+    my $rc = $?;
+    die "herdr: $bin @args: exit status " . ($rc >> 8) . "\n" if $rc != 0;
+    $out = '' unless defined $out;
+    $out =~ s/\A\s+//;
+    $out =~ s/\s+\z//;
+    return $out;
+}
+
+# exec_result runs a herdr command and parses the JSON-RPC envelope. Dies
+# with the structured server error when the envelope carries one. Returns
+# the envelope hashref (result payload in ->{result}).
+sub exec_result {
+    my @args = @_;
+    my $raw  = exec_output(@args);
+    my $envelope = eval { $JSON->decode($raw) };
+    die "herdr: parse envelope: $@" unless $envelope;
+    if ($envelope->{error}) {
+        my $e = $envelope->{error};
+        my $msg = $e->{code} ? "[$e->{code}] $e->{message}" : ($e->{message} // 'unknown error');
+        die "$msg\n";
+    }
+    return $envelope;
+}
+
+# result_payload unwraps the result of an envelope, dying when absent.
+sub result_payload {
+    my ($envelope) = @_;
+    die "herdr: no result in response\n" unless $envelope && $envelope->{result};
+    return $envelope->{result};
+}
+
+# Workspace commands --------------------------------------------------------
+
+sub workspace_list {
+    return result_payload(exec_result('workspace', 'list'));
+}
+
+# workspace_create(LABEL, CWD, FOCUS) creates a workspace and returns the
+# result payload ({workspace => {...}}).
+sub workspace_create {
+    my ($label, $cwd, $focus) = @_;
+    my @args = ('workspace', 'create');
+    push @args, '--cwd', $cwd   if defined $cwd   && length $cwd;
+    push @args, '--label', $label if defined $label && length $label;
+    push @args, $focus ? '--focus' : '--no-focus';
+    return result_payload(exec_result(@args));
+}
+
+sub workspace_focus {
+    my ($workspace_id) = @_;
+    exec_result('workspace', 'focus', $workspace_id);
+    return 1;
+}
+
+# Pane commands -------------------------------------------------------------
+
+# pane_list(WORKSPACE_ID) returns the result payload ({panes => [...]}).
+sub pane_list {
+    my ($workspace_id) = @_;
+    my @args = ('pane', 'list');
+    push @args, '--workspace', $workspace_id if defined $workspace_id && length $workspace_id;
+    return result_payload(exec_result(@args));
+}
+
+# pane_zoom(PANE_ID, MODE) — MODE is one of: toggle, on, off. Empty PANE_ID
+# targets the current pane.
+sub pane_zoom {
+    my ($pane_id, $mode) = @_;
+    my @args = ('pane', 'zoom');
+    push @args, $pane_id if defined $pane_id && length $pane_id;
+    push @args, "--$mode";
+    return result_payload(exec_result(@args));
+}
+
+# pane_layout(PANE_ID) returns the result payload ({layout => {...}}).
+sub pane_layout {
+    my ($pane_id) = @_;
+    return result_payload(exec_result('pane', 'layout', '--pane', $pane_id));
+}
+
+# pane_split(PANE_ID, DIRECTION, RATIO, FOCUS)
+sub pane_split {
+    my ($pane_id, $direction, $ratio, $focus) = @_;
+    my @args = ('pane', 'split');
+    push @args, $pane_id if defined $pane_id && length $pane_id;
+    push @args, '--direction', $direction;
+    push @args, '--ratio', sprintf('%.6f', $ratio) if defined $ratio;
+    push @args, $focus ? '--focus' : '--no-focus';
+    return result_payload(exec_result(@args));
+}
+
+sub pane_rename {
+    my ($pane_id, $label) = @_;
+    my @args = ('pane', 'rename', $pane_id);
+    if (defined $label && length $label) {
+        push @args, $label;
+    } else {
+        push @args, '--clear';
+    }
+    exec_result(@args);
+    return 1;
+}
+
+# pane_process_info(PANE_ID) returns the result payload
+# ({process_info => {...}}).
+sub pane_process_info {
+    my ($pane_id) = @_;
+    return result_payload(exec_result('pane', 'process-info', '--pane', $pane_id));
+}
+
+# pane_focus(DIRECTION) focuses the neighbouring pane of the current pane.
+sub pane_focus {
+    my ($direction) = @_;
+    return result_payload(exec_result('pane', 'focus', '--direction', $direction, '--current'));
+}
+
+# pane_send_keys(PANE_ID, KEY) sends a key stroke to a pane. The response is
+# not an envelope, so only the exit status is checked.
+sub pane_send_keys {
+    my ($pane_id, @keys) = @_;
+    exec_output('pane', 'send-keys', $pane_id, @keys);
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# home — create/focus a workspace named after the current user
+# ---------------------------------------------------------------------------
+
+# Ensures a "home" workspace named after the current user exists and focuses
+# it. If a workspace with the username label already exists, it is simply
+# focused instead of created.
+sub cmd_home {
+    my ($username, $homedir) = (getpwuid($<))[0, 7];
+    die "getting current user\n" unless defined $username && length $username;
+
+    my $snapshot = eval { workspace_list() };
+    die "listing workspaces: $@" if $@;
+
+    my $home_workspace_id;
+    for my $ws (@{ $snapshot->{workspaces} // [] }) {
+        if (($ws->{label} // '') eq $username) {
+            $home_workspace_id = $ws->{workspace_id};
+            last;
+        }
+    }
+
+    if (!defined $home_workspace_id) {
+        my $result = eval { workspace_create($username, $homedir, 1) };
+        die "creating home workspace: $@" if $@;
+        $home_workspace_id = $result->{workspace}{workspace_id};
+    } else {
+        eval { workspace_focus($home_workspace_id) };
+        die "focusing home workspace: $@" if $@;
+    }
+
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# dotfiles — create/focus a workspace on the dotfiles checkout
+# ---------------------------------------------------------------------------
+
+my $DOTFILES_LABEL = 'dotfiles';
+my $DOTFILES_REPO  = 'https://github.com/JFenstermacher/dotfiles.git';
+
+# ensure_checkout(DIR) clones the dotfiles repository into DIR if it is not
+# already a git checkout. An existing directory is never touched.
+sub ensure_checkout {
+    my ($dir) = @_;
+    if (-e $dir) {
+        die "$dir exists and is not a directory\n" unless -d $dir;
+        return 1 if -e File::Spec->catfile($dir, '.git');
+        die "$dir exists but is not a git repository; refusing to overwrite\n";
+    }
+    system('git', 'clone', $DOTFILES_REPO, $dir) == 0
+        or die "cloning $DOTFILES_REPO to $dir failed\n";
+    return 1;
+}
+
+# Ensures the dotfiles repository is checked out at ~/.dotfiles and a
+# workspace named "dotfiles" focused on it exists and is focused.
+sub cmd_dotfiles {
+    my (undef, $homedir) = (getpwuid($<))[0, 7];
+    die "getting current user\n" unless defined $homedir && length $homedir;
+    my $dotfiles_dir = File::Spec->catdir($homedir, '.dotfiles');
+
+    ensure_checkout($dotfiles_dir);
+
+    my $snapshot = eval { workspace_list() };
+    die "listing workspaces: $@" if $@;
+
+    my $dotfiles_workspace_id;
+    for my $ws (@{ $snapshot->{workspaces} // [] }) {
+        if (($ws->{label} // '') eq $DOTFILES_LABEL) {
+            $dotfiles_workspace_id = $ws->{workspace_id};
+            last;
+        }
+    }
+
+    if (!defined $dotfiles_workspace_id) {
+        my $result = eval { workspace_create($DOTFILES_LABEL, $dotfiles_dir, 1) };
+        die "creating dotfiles workspace: $@" if $@;
+        $dotfiles_workspace_id = $result->{workspace}{workspace_id};
+    } else {
+        eval { workspace_focus($dotfiles_workspace_id) };
+        die "focusing dotfiles workspace: $@" if $@;
+    }
+
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# terminal — manage a persistent "terminal" pane in the current tab
+# ---------------------------------------------------------------------------
+
+# Behaviour:
+#   - Terminal exists in the tab: toggle zoom on the current pane.
+#   - No terminal + zoomed: unzoom first, then create terminal at 30%
+#     below and switch focus to it.
+#   - No terminal + not zoomed: create terminal at 30% below, switch
+#     focus to it.
+sub cmd_terminal {
+    my $workspace_id = $ENV{HERDR_WORKSPACE_ID} // '';
+    my $tab_id       = $ENV{HERDR_TAB_ID}       // '';
+    my $pane_id      = $ENV{HERDR_PANE_ID}      // '';
+
+    die "HERDR_WORKSPACE_ID not set\n" unless length $workspace_id;
+    die "HERDR_TAB_ID and HERDR_PANE_ID must be set (is the plugin action context correct?)\n"
+        unless length $tab_id && length $pane_id;
+
+    my $panes = eval { pane_list($workspace_id) };
+    die "listing panes: $@" if $@;
+
+    # Look for an existing "terminal" pane in the current tab only.
+    for my $p (@{ $panes->{panes} // [] }) {
+        if (($p->{label} // '') eq 'terminal' && ($p->{tab_id} // '') eq $tab_id) {
+            # Terminal exists — toggle zoom on the current pane.
+            pane_zoom('', 'toggle');
+            return 1;
+        }
+    }
+
+    # No terminal pane in this tab. If the current pane is zoomed, unzoom
+    # before splitting.
+    my $layout = eval { pane_layout($pane_id) };
+    if ($layout && $layout->{layout}{zoomed}) {
+        eval { pane_zoom($pane_id, 'off') };
+        die "unzooming pane: $@" if $@;
+    }
+
+    # Record existing pane IDs before the split so we can find the new one.
+    my %before = map { $_->{pane_id} => 1 } @{ $panes->{panes} // [] };
+
+    # Split: original pane keeps 70% on top, new terminal gets 30% at the
+    # bottom. --focus shifts focus to the new pane.
+    eval { pane_split($pane_id, 'down', 0.7, 1) };
+    die "splitting pane: $@" if $@;
+
+    # Find the new pane by diffing against the before-split list.
+    my $after = eval { pane_list($workspace_id) };
+    die "listing panes after split: $@" if $@;
+
+    my $new_pane_id;
+    for my $p (@{ $after->{panes} // [] }) {
+        next if $before{ $p->{pane_id} };
+        $new_pane_id = $p->{pane_id};
+        last;
+    }
+    die "could not find newly created pane\n" unless defined $new_pane_id;
+
+    eval { pane_rename($new_pane_id, 'terminal') };
+    die "renaming pane: $@" if $@;
+
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# nav — smart pane navigation (vim-aware)
+# ---------------------------------------------------------------------------
+
+# Foreground process names that indicate the current pane is running
+# vim/neovim. When detected, pane navigation keys are forwarded to the
+# editor instead of handled by herdr.
+my %VIM_PROCESS_NAMES = map { $_ => 1 } qw(
+    nvim nvim-qt vim gvim view vimdiff gview rvim ex neovide
+);
+
+# Direction -> vim window navigation key forwarded when the foreground
+# process is vim.
+my %VIM_KEYS = (
+    left  => 'ctrl+h',
+    right => 'ctrl+l',
+    up    => 'ctrl+k',
+    down  => 'ctrl+j',
+);
+
+# When the current pane's foreground process is vim/neovim, the corresponding
+# window navigation keys are forwarded to the editor. Otherwise herdr pane
+# focus switches to the neighbouring pane.
+sub cmd_nav {
+    my ($direction) = @_;
+    my $pane_id = $ENV{HERDR_PANE_ID} // '';
+    die "HERDR_PANE_ID not set\n" unless length $pane_id;
+
+    # Check if the foreground process is vim. On lookup errors, fall through
+    # to plain pane focus.
+    my $info = eval { pane_process_info($pane_id) };
+    if ($info) {
+        for my $proc (@{ $info->{process_info}{foreground_processes} // [] }) {
+            my $name = lc($proc->{name} // '');
+            if ($VIM_PROCESS_NAMES{$name}) {
+                my $key = $VIM_KEYS{$direction}
+                    or die "unknown direction: $direction\n";
+                return pane_send_keys($pane_id, $key);
+            }
+        }
+    }
+
+    my %dirs = map { $_ => $_ } qw(left right up down);
+    my $dir = $dirs{$direction}
+        or die "unknown direction: $direction\n";
+    return pane_focus($dir);
+}
+
+# ---------------------------------------------------------------------------
+# last-workspace — last-workspace toggle action + event handlers
+# ---------------------------------------------------------------------------
+
+# Memory state machine ------------------------------------------------------
+#
+# The tracked workspace history is either empty (nothing seen yet) or a
+# pair (current, last). An empty state is represented by both fields being
+# the empty string.
+
+# Persisted state (JSON on disk) --------------------------------------------
+#
+# state.json:
+#   { "current_workspace_id": "...", "last_workspace_id": "...",
+#     "updated_unix_ms": 1234567890123 }
+# The two workspace fields are omitted when empty, mirroring the Go
+# implementation's omitempty.
+
+# State store with file locking ---------------------------------------------
+
+my $STATE_FILE_NAME = 'state.json';
+my $LOCK_FILE_NAME  = 'state.lock';
+
+sub plugin_state_dir {
+    my $dir = $ENV{HERDR_PLUGIN_STATE_DIR} // '';
+    die "HERDR_PLUGIN_STATE_DIR is not set (herdr should provide this)\n"
+        unless length $dir;
+    return $dir;
+}
+
+# state_read(DIR) loads state.json into memory form. Missing or malformed
+# state is treated as empty and repaired on the next write.
+sub state_read {
+    my ($dir) = @_;
+    my $path = File::Spec->catfile($dir, $STATE_FILE_NAME);
+    open(my $fh, '<', $path) or return { current => '', last => '' };
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    my $state = eval { $JSON->decode($data) };
+    return { current => '', last => '' } unless $state;
+    my $current = $state->{current_workspace_id} // '';
+    my $last    = $state->{last_workspace_id}    // '';
+    return { current => '', last => '' } unless length $current;
+    $last = '' if $last eq $current;
+    return { current => $current, last => $last };
+}
+
+sub unix_millis {
+    return int(time() * 1000);
+}
+
+# state_write(DIR, MEMORY) writes the state file atomically (temp file +
+# rename).
+sub state_write {
+    my ($dir, $mem) = @_;
+    my $path = File::Spec->catfile($dir, $STATE_FILE_NAME);
+
+    my $state = { updated_unix_ms => unix_millis() };
+    $state->{current_workspace_id} = $mem->{current} if length $mem->{current};
+    $state->{last_workspace_id}    = $mem->{last}    if length $mem->{last};
+
+    my $json = $JSON->pretty->encode($state);
+    $json .= "\n";
+
+    my $tmp = File::Spec->catfile($dir,
+        sprintf('.%s.tmp.%d.%d', $STATE_FILE_NAME, $$, unix_millis()));
+    open(my $fh, '>', $tmp) or die "writing temp state file: $!\n";
+    print {$fh} $json or die "writing temp state file: $!\n";
+    close($fh) or do { my $e = $!; unlink $tmp; die "writing temp state file: $e\n"; };
+    chmod 0644, $tmp;
+    rename($tmp, $path) or do {
+        my $e = $!;
+        unlink $tmp;
+        die "replacing state file: $e\n";
+    };
+    return 1;
+}
+
+# state_changed(OLD, NEW) — Go compares struct values; here the pair is the
+# whole state.
+sub state_changed {
+    my ($old, $new) = @_;
+    return $old->{current} ne $new->{current} || $old->{last} ne $new->{last};
+}
+
+# state_update(DIR, FN) reads the persisted state under an exclusive lock,
+# applies FN(memory) => (new_memory, result), writes back only if the state
+# changed, and returns the result.
+sub state_update {
+    my ($dir, $fn) = @_;
+
+    make_path($dir, { mode => 0755 });
+
+    my $lock_path = File::Spec->catfile($dir, $LOCK_FILE_NAME);
+    open(my $lock, '+>>', $lock_path) or die "opening lock file: $!\n";
+    flock($lock, LOCK_EX) or die "acquiring lock: $!\n";
+
+    my $result = eval {
+        my $mem = state_read($dir);
+        # Snapshot the old state: handlers may mutate $mem in place, and the
+        # change detection must compare against the pre-handler state.
+        my $old = { current => $mem->{current}, last => $mem->{last} };
+        my ($new_mem, $result) = $fn->($mem);
+        state_write($dir, $new_mem) if state_changed($old, $new_mem);
+        return $result;
+    };
+    my $err = $@;
+
+    flock($lock, LOCK_UN);
+    close($lock);
+
+    die $err if $err;
+    return $result;
+}
+
+# Helpers -------------------------------------------------------------------
+
+sub focused_workspace_id {
+    my ($snapshot) = @_;
+    for my $ws (@{ $snapshot->{workspaces} // [] }) {
+        return $ws->{workspace_id} if $ws->{focused};
+    }
+    return '';
+}
+
+sub snapshot_contains {
+    my ($snapshot, $id) = @_;
+    for my $ws (@{ $snapshot->{workspaces} // [] }) {
+        return 1 if $ws->{workspace_id} eq $id;
+    }
+    return 0;
+}
+
+# extract_string(RAW, KEY...) navigates a JSON object by path and returns
+# the string value at the leaf, or '' if any step fails.
+sub extract_string {
+    my ($raw, @path) = @_;
+    return '' unless defined $raw && length $raw;
+    my $v = eval { $JSON->decode($raw) };
+    return '' unless defined $v;
+    for my $key (@path) {
+        return '' unless ref($v) eq 'HASH';
+        $v = $v->{$key};
+    }
+    return (defined $v && !ref $v) ? $v : '';
+}
+
+# event_workspace_id extracts the workspace_id from the
+# HERDR_PLUGIN_EVENT_JSON environment variable.
+sub event_workspace_id {
+    my $raw = $ENV{HERDR_PLUGIN_EVENT_JSON} // '';
+    return '' unless length $raw;
+    return extract_string($raw, 'data', 'workspace_id');
+}
+
+# context_workspace_id extracts the workspace_id from the
+# HERDR_PLUGIN_CONTEXT_JSON environment variable.
+sub context_workspace_id {
+    my $raw = $ENV{HERDR_PLUGIN_CONTEXT_JSON} // '';
+    return '' unless length $raw;
+    return extract_string($raw, 'workspace_id');
+}
+
+# LastWorkspaceToggle handles the "last-workspace toggle" action. It looks
+# up the previously focused workspace and switches to it, or seeds the
+# state on first run.
+sub cmd_last_workspace_toggle {
+    my $state_dir = plugin_state_dir();
+
+    my $snapshot = eval { workspace_list() };
+    die "listing workspaces: $@" if $@;
+
+    my $current_id = focused_workspace_id($snapshot);
+    # Fall back to context workspace_id if no workspace is focused.
+    if (!length $current_id) {
+        $current_id = context_workspace_id();
+        $current_id = ''
+            if length($current_id) && !snapshot_contains($snapshot, $current_id);
+    }
+
+    if (!length $current_id) {
+        # Seed/repair state without focusing.
+        state_update($state_dir, sub { return $_[0], '' });
+        return 1;
+    }
+
+    my $target = state_update($state_dir, sub {
+        my ($m) = @_;
+        if (!length $m->{current}) {
+            return { current => $current_id, last => '' }, '';
+        }
+        if (!length($m->{last})
+            || !snapshot_contains($snapshot, $m->{last})
+            || $m->{last} eq $current_id) {
+            $m->{last} = '';
+            return $m, '';
+        }
+        return $m, $m->{last};
+    });
+
+    if (length $target) {
+        eval { workspace_focus($target) };
+        die "focusing workspace $target: $@" if $@;
+    }
+
+    return 1;
+}
+
+# LastWorkspaceFocused handles the "workspace.focused" event from herdr. It
+# updates the current/last workspace tracking.
+sub cmd_last_workspace_focused {
+    my $event_id = event_workspace_id();
+    return 1 unless length $event_id;
+
+    my $state_dir = plugin_state_dir();
+
+    my $snapshot = eval { workspace_list() };
+    die "listing workspaces: $@" if $@;
+
+    # Only act if the event matches the currently focused workspace.
+    return 1 if focused_workspace_id($snapshot) ne $event_id;
+
+    state_update($state_dir, sub {
+        my ($m) = @_;
+        if (!length $m->{current}) {
+            return { current => $event_id, last => '' };
+        }
+        return $m if $m->{current} eq $event_id;
+        return { current => $event_id, last => $m->{current} };
+    });
+
+    return 1;
+}
+
+# LastWorkspaceClosed handles the "workspace.closed" event from herdr. It
+# removes the closed workspace from tracking.
+sub cmd_last_workspace_closed {
+    my $closed_id = event_workspace_id();
+    return 1 unless length $closed_id;
+
+    my $state_dir = plugin_state_dir();
+
+    my $snapshot = eval { workspace_list() };
+    die "listing workspaces: $@" if $@;
+
+    my $focused_id = focused_workspace_id($snapshot);
+
+    state_update($state_dir, sub {
+        my ($m) = @_;
+        return $m unless length $m->{current};
+        $m->{current} = $focused_id if $m->{current} eq $closed_id;
+        $m->{last} = '' if $m->{last} eq $closed_id || $m->{last} eq $m->{current};
+        return { current => '', last => '' } unless length $m->{current};
+        return $m;
+    });
+
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+# run(NAME, FN, ARGS...) invokes the subcommand body and reports failures as
+# "NAME: <error>" with exit status 1, mirroring the Go main.go wrappers.
+sub run {
+    my ($name, $fn, @args) = @_;
+    eval { $fn->(@args) };
+    if ($@) {
+        my $err = $@;
+        $err =~ s/\n\z//;
+        print STDERR "$name: $err\n";
+        exit 1;
+    }
+    return;
+}
+
+my @args = @ARGV;
+
+# Subcommand-based dispatch (nav left, nav right, etc.)
+if (@args >= 2 && $args[0] eq 'nav') {
+    run("nav $args[1]", \&cmd_nav, $args[1]);
+    exit 0;
+}
+
+# Home subcommand dispatch.
+if (@args >= 1 && $args[0] eq 'home') {
+    run('home', \&cmd_home);
+    exit 0;
+}
+
+# Dotfiles subcommand dispatch.
+if (@args >= 1 && $args[0] eq 'dotfiles') {
+    run('dotfiles', \&cmd_dotfiles);
+    exit 0;
+}
+
+# Last-workspace subcommand dispatch.
+if (@args >= 1 && $args[0] eq 'last-workspace') {
+    if (@args < 2) {
+        print STDERR "usage: herdr-plugin last-workspace <toggle|focused|closed>\n";
+        exit 2;
+    }
+    my %subcommands = (
+        toggle  => \&cmd_last_workspace_toggle,
+        focused => \&cmd_last_workspace_focused,
+        closed  => \&cmd_last_workspace_closed,
+    );
+    my $fn = $subcommands{ $args[1] };
+    if (!$fn) {
+        print STDERR "unknown last-workspace subcommand: $args[1]\n";
+        exit 2;
+    }
+    run("last-workspace $args[1]", $fn);
+    exit 0;
+}
+
+# Terminal subcommand dispatch.
+if (@args >= 1 && $args[0] eq 'terminal') {
+    run('terminal', \&cmd_terminal);
+    exit 0;
+}
+
+print STDERR "unknown action: " . ($args[0] // '') . "\n";
+exit 1;
